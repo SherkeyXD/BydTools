@@ -16,6 +16,7 @@ public sealed class VfsExtractor
     private readonly ILogger _logger;
     private readonly MemoryPackSchema? _jsonSchema;
     private readonly IReadOnlyDictionary<string, IReadOnlyDictionary<int, string>>? _unionMaps;
+    private readonly MemoryPackDecodeOptions? _decodeOptions;
     private readonly bool _rawJsonData;
     private readonly bool _rawBundles;
     private readonly bool _rawManifests;
@@ -26,12 +27,14 @@ public sealed class VfsExtractor
         MemoryPackSchema? jsonSchema = null,
         IReadOnlyDictionary<string, IReadOnlyDictionary<int, string>>? unionMaps = null,
         bool rawBundles = false,
-        bool rawManifests = false)
+        bool rawManifests = false,
+        MemoryPackDecodeOptions? decodeOptions = null)
     {
         _logger = logger;
         _rawJsonData = rawJsonData;
         _jsonSchema = jsonSchema;
         _unionMaps = unionMaps;
+        _decodeOptions = decodeOptions;
         _rawBundles = rawBundles;
         _rawManifests = rawManifests;
     }
@@ -178,6 +181,8 @@ public sealed class VfsExtractor
                 ? $"Done, {extracted} files extracted."
                 : $"Done, {extracted} files extracted. {failed} failed."
         );
+        if (kind == ContentKind.JsonData && _decodeOptions?.Audit is MemoryPackFallbackAudit audit)
+            _logger.Info(audit.FormatSummary());
         return new VfsExtractResult(extracted, failed);
     }
 
@@ -315,8 +320,8 @@ public sealed class VfsExtractor
             ContentKind.JsonData => _rawJsonData
                 ? null
                 : _jsonSchema == null
-                    ? new JsonDataHandler(pool)
-                    : new JsonDataHandler(_jsonSchema, _unionMaps, pool),
+                    ? new JsonDataHandler(pool, _decodeOptions)
+                    : new JsonDataHandler(_jsonSchema, _unionMaps, pool, _decodeOptions),
             ContentKind.Bundle => _rawBundles ? null : new BundleHandler(),
             ContentKind.BundleManifest => _rawManifests ? null : new BundleManifestHandler(),
             _ => null,

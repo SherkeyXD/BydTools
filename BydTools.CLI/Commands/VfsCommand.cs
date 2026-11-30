@@ -42,8 +42,15 @@ public sealed class VfsCommand : ICommand
         }
 
         bool rawMode = parser.HasFlag("raw");
+        bool strictSchema = parser.HasFlag("strict-schema");
+        bool auditFallbacks = parser.HasFlag("audit-fallbacks");
         MemoryPackSchema? jsonSchema = null;
         IReadOnlyDictionary<string, IReadOnlyDictionary<int, string>>? unionMaps = null;
+        MemoryPackDecodeOptions? decodeOptions = (strictSchema || auditFallbacks)
+            ? new MemoryPackDecodeOptions(
+                StrictSchema: strictSchema,
+                Audit: auditFallbacks ? new MemoryPackFallbackAudit() : null)
+            : null;
         if (!rawMode)
         {
             string? schemaDir = parser.Get("schema-dir");
@@ -51,11 +58,7 @@ public sealed class VfsCommand : ICommand
             {
                 try
                 {
-                    MemoryPackExport.Paths paths = MemoryPackExport.Resolve(schemaDir);
-                    jsonSchema = MemoryPackSchema.Load(paths.Schema, paths.TypeIndex);
-                    unionMaps = string.IsNullOrWhiteSpace(paths.UnionMap)
-                        ? MemoryPackResources.UnionMaps
-                        : JsonDataMemoryPack.LoadUnionMap(paths.UnionMap);
+                    (jsonSchema, unionMaps) = MemoryPackExport.Load(schemaDir, MemoryPackResources.UnionMaps);
                 }
                 catch (ArgumentException ex)
                 {
@@ -76,7 +79,8 @@ public sealed class VfsCommand : ICommand
             jsonSchema: jsonSchema,
             unionMaps: unionMaps,
             rawBundles: rawMode,
-            rawManifests: rawMode);
+            rawManifests: rawMode,
+            decodeOptions: decodeOptions);
 
         string outputPath = session.OutputPath!;
         return session.RunWithProgress(createProgress =>
@@ -111,8 +115,10 @@ public sealed class VfsCommand : ICommand
             )
             .AddCryptoAndJobs("How many chunks to read at once")
             .Add("raw", null, "Write JsonData, Bundle (.ab), and BundleManifest (.hgmmap) without post-VFS decoding")
-            .Add("schema-dir", null, "beyond-mp-schema export directory (overrides embedded)", "dir",
-                continuation: "Loads schemas/type_index/union-map/unmanaged/enums as .msgpack.lz4 or .json. Ignored with --raw.")
+            .Add("schema-dir", null, "beyond-mp-schema bundle file or export directory (overrides embedded)", "path",
+                continuation: "Prefers schema-bundle.{msgpack.lz4,json}; falls back to schemas/type_index/union-map/unmanaged/enums. Ignored with --raw.")
+            .Add("strict-schema", null, "Disable legacy hardcoded unions, byte-peeking probes, and root-name guessing for JsonData")
+            .Add("audit-fallbacks", null, "Print a grouped summary of all legacy fallback/heuristic hits during JsonData decoding")
             .Add("debug", "d", "Scan block declarations without extracting")
             .Add("verbose", "v", "Print per-chunk and per-file details")
             .Add("help", "h", "Show help information");
