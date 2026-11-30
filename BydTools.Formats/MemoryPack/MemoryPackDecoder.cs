@@ -21,6 +21,8 @@ public sealed class MemoryPackDecoder
     private readonly MemoryPackSchema _schema;
     private readonly BeyondStringPool? _pool;
     private readonly MemoryPackUnionResolver _unions;
+    private readonly bool _strict;
+    private readonly MemoryPackFallbackAudit? _audit;
     private readonly ConcurrentDictionary<string, TypePlan> _plans = new(StringComparer.Ordinal);
     private readonly ConcurrentDictionary<MpType, TypePlan[]> _memberPlans = new(ReferenceEqualityComparer.Instance);
     private readonly ConcurrentDictionary<MpType, TypePlan[]> _memorypackMemberPlans = new(ReferenceEqualityComparer.Instance);
@@ -29,11 +31,14 @@ public sealed class MemoryPackDecoder
     public MemoryPackDecoder(
         MemoryPackSchema schema,
         BeyondStringPool? pool = null,
-        IReadOnlyDictionary<string, IReadOnlyDictionary<int, string>>? unionMaps = null)
+        IReadOnlyDictionary<string, IReadOnlyDictionary<int, string>>? unionMaps = null,
+        MemoryPackDecodeOptions? options = null)
     {
         _schema = schema;
         _pool = pool;
         _unions = new MemoryPackUnionResolver(schema, unionMaps);
+        _strict = options?.StrictSchema == true;
+        _audit = options?.Audit;
     }
 
     public void WriteJson(ReadOnlySpan<byte> data, string rootType, ArrayBufferWriter<byte> output)
@@ -80,25 +85,30 @@ public sealed class MemoryPackDecoder
         return plans;
     }
 
-    private static UnmanagedWrapperKind GetWrapperKind(string type)
+    private static MpUnmanagedWrapperKind ResolveWrapperKind(string type, MpUnmanagedLayout? layout)
     {
+        if (layout != null && layout.WrapperKind != MpUnmanagedWrapperKind.None)
+            return layout.WrapperKind;
         if (type.StartsWith("System.Nullable`1<", StringComparison.Ordinal)
             || type.StartsWith("System.Nullable<", StringComparison.Ordinal))
-            return UnmanagedWrapperKind.Nullable;
+            return MpUnmanagedWrapperKind.Nullable;
         if (type.StartsWith("Beyond.Optional`1<", StringComparison.Ordinal)
             || type.StartsWith("Beyond.Optional<", StringComparison.Ordinal))
-            return UnmanagedWrapperKind.Optional;
-        return UnmanagedWrapperKind.None;
+            return MpUnmanagedWrapperKind.Optional;
+        return MpUnmanagedWrapperKind.None;
     }
 
     private static (int FlagIndex, int ValueIndex) FindWrapperFieldIndices(
         MpUnmanagedLayout? layout,
-        UnmanagedWrapperKind kind)
+        MpUnmanagedWrapperKind kind)
     {
-        if (layout == null || kind == UnmanagedWrapperKind.None)
+        if (layout == null || kind == MpUnmanagedWrapperKind.None)
             return (-1, -1);
 
-        string flagName = kind == UnmanagedWrapperKind.Nullable ? "hasValue" : "enabled";
+        if (layout.FlagFieldIndex is int preFlag)
+            return (preFlag, layout.ValueFieldIndex ?? -1);
+
+        string flagName = kind == MpUnmanagedWrapperKind.Nullable ? "hasValue" : "enabled";
         int flagIndex = -1;
         int valueIndex = -1;
         for (int i = 0; i < layout.Fields.Length; i++)
@@ -106,7 +116,7 @@ public sealed class MemoryPackDecoder
             string name = layout.Fields[i].Name;
             if (name == flagName)
                 flagIndex = i;
-            else if (kind == UnmanagedWrapperKind.Nullable && name == "value")
+            else if (kind == MpUnmanagedWrapperKind.Nullable && name == "value")
                 valueIndex = i;
         }
 
@@ -115,10 +125,10 @@ public sealed class MemoryPackDecoder
 
     private TypePlan BuildPlan(string type)
     {
-        UnmanagedWrapperKind wrapperKind = GetWrapperKind(type);
-        bool isOptional = wrapperKind == UnmanagedWrapperKind.Optional;
-
         _schema.TryUnmanaged(type, out MpUnmanagedLayout? unmanaged);
+        MpUnmanagedWrapperKind wrapperKind = ResolveWrapperKind(type, unmanaged);
+        bool isOptional = wrapperKind == MpUnmanagedWrapperKind.Optional;
+
         if (isOptional)
         {
             _schema.TryResolve(type, hint: null, out MpType? opt, out _);
@@ -135,11 +145,21 @@ public sealed class MemoryPackDecoder
             return new UnmanagedPlan(unmanaged, formatterType, wrapperKind, flagIdx, valIdx);
         }
 
-        Dictionary<int, string>? unionMap = _unions.LookupUnionMap(type);
-        if (unionMap != null || MemoryPackUnionResolver.IsHardcodedTaggedUnion(type))
+        string unionLookupKey = type;
+        if (_schema.TryResolveNamed(type, out MpType? namedType) && !string.IsNullOrEmpty(namedType.UnionKey))
+            unionLookupKey = namedType.UnionKey;
+
+        Dictionary<int, string>? unionMap = _unions.LookupUnionMap(unionLookupKey);
+        if (unionMap != null)
             return new TaggedUnionPlan(unionMap);
 
-        if (_schema.TryPolymorphicBase(type, out MpType? polyBase, out MpType[] polyDerived)
+        if (!_strict && MemoryPackUnionResolver.IsHardcodedTaggedUnion(type))
+        {
+            _audit?.Record("hardcoded_union", type);
+            return new TaggedUnionPlan(null);
+        }
+
+        if (!_strict && _schema.TryPolymorphicBase(type, out MpType? polyBase, out MpType[] polyDerived)
             && polyBase != null)
             return new PolymorphicPlan(polyDerived);
 
@@ -239,7 +259,9 @@ public sealed class MemoryPackDecoder
         int depth,
         bool sandbox,
         MpCollectionEncoding collectionEncoding,
-        Utf8JsonWriter? writer)
+        Utf8JsonWriter? writer,
+        int? pairMidPad = null,
+        int? pairEndPad = null)
     {
         if (depth > 64)
             throw new InvalidDataException($"MemoryPack nesting is deeper than 64 at offset {reader.Position}.");
@@ -295,7 +317,7 @@ public sealed class MemoryPackDecoder
         }
 
         if (plan is PolymorphicPlan polyPlan
-            && TryWritePolymorphic(ref reader, polyPlan, depth, sandbox, writer))
+            && TryWritePolymorphic(ref reader, type, polyPlan, depth, sandbox, writer))
             return;
 
         switch (plan)
@@ -312,7 +334,7 @@ public sealed class MemoryPackDecoder
                 WriteList(ref reader, listPlan, hint, depth, sandbox, collectionEncoding, writer);
                 break;
             case DictionaryPlan dictPlan:
-                WriteDictionary(ref reader, dictPlan, depth, sandbox, writer);
+                WriteDictionary(ref reader, dictPlan, depth, sandbox, writer, pairMidPad, pairEndPad);
                 break;
             case NullablePlan nullablePlan:
                 WriteNullable(ref reader, nullablePlan, depth, sandbox, writer);
@@ -440,6 +462,7 @@ public sealed class MemoryPackDecoder
                 WriteVecInt(writer, reader.ReadInt32(), reader.ReadInt32(), reader.ReadInt32());
                 break;
             case MpKind.AnimationCurve:
+                _audit?.Record("hardcoded_animation_curve", "UnityEngine.AnimationCurve");
                 WriteUnityAnimationCurve(ref reader, writer);
                 break;
             default:
@@ -450,7 +473,7 @@ public sealed class MemoryPackDecoder
     private void WriteUnmanaged(
         ref SpanReader reader,
         MpUnmanagedLayout layout,
-        UnmanagedWrapperKind wrapperKind,
+        MpUnmanagedWrapperKind wrapperKind,
         int flagFieldIndex,
         int valueFieldIndex,
         int depth,
@@ -468,7 +491,7 @@ public sealed class MemoryPackDecoder
         MpUnmanagedField[] fields = layout.Fields;
         TypePlan[] fieldPlans = GetUnmanagedFieldPlans(layout);
 
-        if (wrapperKind != UnmanagedWrapperKind.None && flagFieldIndex >= 0)
+        if (wrapperKind != MpUnmanagedWrapperKind.None && flagFieldIndex >= 0)
         {
             MpUnmanagedField flagField = fields[flagFieldIndex];
             reader.Position = origin + flagField.Offset;
@@ -480,7 +503,7 @@ public sealed class MemoryPackDecoder
                 return;
             }
 
-            if (wrapperKind == UnmanagedWrapperKind.Nullable && valueFieldIndex >= 0)
+            if (wrapperKind == MpUnmanagedWrapperKind.Nullable && valueFieldIndex >= 0)
             {
                 MpUnmanagedField valueField = fields[valueFieldIndex];
                 reader.Position = origin + valueField.Offset;
@@ -840,6 +863,7 @@ public sealed class MemoryPackDecoder
 
     private bool TryWritePolymorphic(
         ref SpanReader reader,
+        string staticType,
         PolymorphicPlan plan,
         int depth,
         bool sandbox,
@@ -900,6 +924,7 @@ public sealed class MemoryPackDecoder
             chosen = untaggedChosen;
         }
 
+        _audit?.Record("polymorphic_probe", $"{staticType} -> {chosen!.TargetType}");
         WriteObject(ref reader, chosen!, extraType: chosen!.TargetType, extraTag: tag, depth, sandbox, writer);
         return true;
     }
@@ -926,6 +951,14 @@ public sealed class MemoryPackDecoder
             WriteObject(ref reader, mappedType, extraType: ShortName(mappedType), extraTag: tag.Value, depth, sandbox, writer);
             return;
         }
+
+        if (_strict)
+        {
+            throw new InvalidDataException(
+                $"Strict schema mode: unmapped union tag {tag.Value} for {staticType} at offset {origin}.");
+        }
+
+        _audit?.Record("union_backtrack", $"{staticType}#{tag.Value}");
 
         int afterTag = reader.Position;
         byte? headerByte = afterTag < reader.Length ? reader.Buffer[afterTag] : null;
@@ -1077,6 +1110,7 @@ public sealed class MemoryPackDecoder
         }
         else if (count > 0 && count < type.Wire.Length && !sandbox)
         {
+            _audit?.Record("truncated_object_read", $"{type.TargetType} ({count}/{type.Wire.Length})");
             members = type.Wire;
             memberCount = count.Value;
         }
@@ -1098,7 +1132,8 @@ public sealed class MemoryPackDecoder
                 sawType = true;
             writer?.WritePropertyName(member.Name);
             WriteValue(
-                ref reader, member.Type, memberPlans[i], member.Name, depth + 1, sandbox, member.CollectionEncoding, writer);
+                ref reader, member.Type, memberPlans[i], member.Name, depth + 1, sandbox, member.CollectionEncoding, writer,
+                member.PairMidPad, member.PairEndPad);
         }
 
         if (writer != null)
@@ -1146,18 +1181,22 @@ public sealed class MemoryPackDecoder
         string element = plan.ElementType;
         TypePlan? elemPlan = elemLayout == null ? plan.GetElementPlan(this) : null;
 
+        bool explicitFormatter = encoding == MpCollectionEncoding.Formatter;
         writer?.WriteStartArray();
         for (int i = 0; i < count; i++)
         {
             if (elemLayout != null && !memcpyArray
-                && TryWriteUnmanagedFormatter(ref reader, plan.ElementFormatterType, UnmanagedWrapperKind.None, depth + 1, sandbox, writer))
+                && (explicitFormatter || !_strict)
+                && TryWriteUnmanagedFormatter(ref reader, plan.ElementFormatterType, MpUnmanagedWrapperKind.None, depth + 1, sandbox, writer))
             {
+                if (!explicitFormatter)
+                    _audit?.Record("list_unmanaged_formatter_probe", element);
                 continue;
             }
 
             if (elemLayout != null)
             {
-                WriteUnmanaged(ref reader, elemLayout, UnmanagedWrapperKind.None, -1, -1, depth + 1, sandbox, writer);
+                WriteUnmanaged(ref reader, elemLayout, MpUnmanagedWrapperKind.None, -1, -1, depth + 1, sandbox, writer);
             }
             else
             {
@@ -1171,7 +1210,7 @@ public sealed class MemoryPackDecoder
     private bool TryWriteUnmanagedFormatter(
         ref SpanReader reader,
         MpType? formatterType,
-        UnmanagedWrapperKind wrapperKind,
+        MpUnmanagedWrapperKind wrapperKind,
         int depth,
         bool sandbox,
         Utf8JsonWriter? writer)
@@ -1183,7 +1222,7 @@ public sealed class MemoryPackDecoder
         if (formatterCount <= 0 || reader.Buffer[reader.Position] != formatterCount)
             return false;
 
-        if (wrapperKind == UnmanagedWrapperKind.None)
+        if (wrapperKind == MpUnmanagedWrapperKind.None)
         {
             WriteObject(ref reader, formatterType, extraType: null, extraTag: null, depth, sandbox, writer);
             return true;
@@ -1206,9 +1245,9 @@ public sealed class MemoryPackDecoder
 
         MpMember[] members = formatterType.Wire;
         TypePlan[] memberPlans = GetMemberPlans(formatterType);
-        string flagName = wrapperKind == UnmanagedWrapperKind.Nullable ? "hasValue" : "enabled";
+        string flagName = wrapperKind == MpUnmanagedWrapperKind.Nullable ? "hasValue" : "enabled";
 
-        if (wrapperKind == UnmanagedWrapperKind.Nullable && members.Length == 2 && members[0].Name == flagName && members[1].Name == "value")
+        if (wrapperKind == MpUnmanagedWrapperKind.Nullable && members.Length == 2 && members[0].Name == flagName && members[1].Name == "value")
         {
             bool hasValue = ReadMemberBool(ref reader, members[0], memberPlans[0], depth + 1, sandbox);
             if (!hasValue)
@@ -1224,7 +1263,7 @@ public sealed class MemoryPackDecoder
             return true;
         }
 
-        if (wrapperKind == UnmanagedWrapperKind.Optional && members.Length >= 1 && members[0].Name == flagName)
+        if (wrapperKind == MpUnmanagedWrapperKind.Optional && members.Length >= 1 && members[0].Name == flagName)
         {
             bool enabled = ReadMemberBool(ref reader, members[0], memberPlans[0], depth + 1, sandbox);
             if (!enabled)
@@ -1289,17 +1328,20 @@ public sealed class MemoryPackDecoder
         return tmp.WrittenSpan.SequenceEqual("true"u8);
     }
 
-    private static void MaybeConsumeDictionaryValuePresence(ref SpanReader reader, DictionaryPlan plan)
+    private void MaybeConsumeDictionaryValuePresence(ref SpanReader reader, DictionaryPlan plan)
     {
-        if (!plan.ValueIsObject || plan.ValueObject == null || reader.Remaining < 2)
+        if (_strict || !plan.ValueIsObject || plan.ValueObject == null || reader.Remaining < 2)
             return;
         if (reader.Buffer[reader.Position] != 1)
             return;
 
         byte next = reader.Buffer[reader.Position + 1];
         int wireLength = plan.ValueObject.Wire.Length;
-        if (next == 255 || next == 250 || (wireLength > 1 && next == wireLength))
+        if (wireLength > 1 && (next == 255 || next == 250 || next == wireLength))
+        {
+            _audit?.Record("dict_value_presence_probe", plan.ValueType);
             reader.ReadByte();
+        }
     }
 
     private bool TryUnmanagedPairLayout(string keyType, string valueType, out int midPad, out int endPad)
@@ -1335,6 +1377,12 @@ public sealed class MemoryPackDecoder
         if (_schema.TryUnmanaged(type, out MpUnmanagedLayout? layout) && layout.PayloadSize > 0)
         {
             size = layout.PayloadSize;
+            if (layout.Alignment is int preAlign && preAlign > 0)
+            {
+                align = preAlign;
+                return true;
+            }
+
             align = 1;
             foreach (MpUnmanagedField field in layout.Fields)
             {
@@ -1413,7 +1461,9 @@ public sealed class MemoryPackDecoder
         DictionaryPlan plan,
         int depth,
         bool sandbox,
-        Utf8JsonWriter? writer)
+        Utf8JsonWriter? writer,
+        int? pairMidPad = null,
+        int? pairEndPad = null)
     {
         if (plan.IsV2)
         {
@@ -1440,9 +1490,9 @@ public sealed class MemoryPackDecoder
         TypePlan keyPlan = plan.GetKeyPlan(this);
         TypePlan valuePlan = plan.GetValuePlan(this);
         bool objectKeys = plan.ObjectKeys;
-        bool padPairs = plan.PadPairs;
-        int midPad = plan.MidPad;
-        int endPad = plan.EndPad;
+        int midPad = pairMidPad ?? plan.MidPad;
+        int endPad = pairEndPad ?? plan.EndPad;
+        bool padPairs = (pairMidPad.HasValue || pairEndPad.HasValue) ? (midPad > 0 || endPad > 0) : plan.PadPairs;
 
         if (objectKeys)
             writer?.WriteStartObject();
@@ -1467,10 +1517,10 @@ public sealed class MemoryPackDecoder
                     SkipPad(ref reader, midPad);
                 if (!plan.IsV2)
                     MaybeConsumeDictionaryValuePresence(ref reader, plan);
-                if (plan.ValueUnmanaged != null
-                    && TryWriteUnmanagedFormatter(ref reader, plan.ValueFormatterType, UnmanagedWrapperKind.None, depth + 1, sandbox, writer))
+                if (!_strict && plan.ValueUnmanaged != null
+                    && TryWriteUnmanagedFormatter(ref reader, plan.ValueFormatterType, MpUnmanagedWrapperKind.None, depth + 1, sandbox, writer))
                 {
-                    // Written by formatter
+                    _audit?.Record("dict_unmanaged_formatter_probe", value);
                 }
                 else
                 {
@@ -1488,10 +1538,10 @@ public sealed class MemoryPackDecoder
                     SkipPad(ref reader, midPad);
                 if (!plan.IsV2)
                     MaybeConsumeDictionaryValuePresence(ref reader, plan);
-                if (plan.ValueUnmanaged != null
-                    && TryWriteUnmanagedFormatter(ref reader, plan.ValueFormatterType, UnmanagedWrapperKind.None, depth + 1, sandbox, writer))
+                if (!_strict && plan.ValueUnmanaged != null
+                    && TryWriteUnmanagedFormatter(ref reader, plan.ValueFormatterType, MpUnmanagedWrapperKind.None, depth + 1, sandbox, writer))
                 {
-                    // Written by formatter
+                    _audit?.Record("dict_unmanaged_formatter_probe", value);
                 }
                 else
                 {
@@ -1630,7 +1680,8 @@ public sealed class MemoryPackDecoder
             MpMember member = members[i];
             writer?.WritePropertyName(member.Name);
             WriteValue(
-                ref reader, member.Type, memberPlans[i], member.Name, depth + 1, sandbox, member.CollectionEncoding, writer);
+                ref reader, member.Type, memberPlans[i], member.Name, depth + 1, sandbox, member.CollectionEncoding, writer,
+                member.PairMidPad, member.PairEndPad);
         }
 
         writer?.WriteEndObject();
@@ -1779,25 +1830,18 @@ public sealed class MemoryPackDecoder
         return leaf.EndsWith(suffix, StringComparison.Ordinal) ? leaf[..^suffix.Length] : leaf;
     }
 
-    private enum UnmanagedWrapperKind : byte
-    {
-        None,
-        Nullable,
-        Optional,
-    }
-
     private abstract class TypePlan;
 
     private sealed class OptionalPlan(
         MpUnmanagedLayout? unmanaged,
         MpType? resolvedObject,
-        UnmanagedWrapperKind wrapperKind,
+        MpUnmanagedWrapperKind wrapperKind,
         int flagFieldIndex,
         int valueFieldIndex) : TypePlan
     {
         public MpUnmanagedLayout? Unmanaged { get; } = unmanaged;
         public MpType? ResolvedObject { get; } = resolvedObject;
-        public UnmanagedWrapperKind WrapperKind { get; } = wrapperKind;
+        public MpUnmanagedWrapperKind WrapperKind { get; } = wrapperKind;
         public int FlagFieldIndex { get; } = flagFieldIndex;
         public int ValueFieldIndex { get; } = valueFieldIndex;
     }
@@ -1805,13 +1849,13 @@ public sealed class MemoryPackDecoder
     private sealed class UnmanagedPlan(
         MpUnmanagedLayout layout,
         MpType? formatterType,
-        UnmanagedWrapperKind wrapperKind,
+        MpUnmanagedWrapperKind wrapperKind,
         int flagFieldIndex,
         int valueFieldIndex) : TypePlan
     {
         public MpUnmanagedLayout Layout { get; } = layout;
         public MpType? FormatterType { get; } = formatterType;
-        public UnmanagedWrapperKind WrapperKind { get; } = wrapperKind;
+        public MpUnmanagedWrapperKind WrapperKind { get; } = wrapperKind;
         public int FlagFieldIndex { get; } = flagFieldIndex;
         public int ValueFieldIndex { get; } = valueFieldIndex;
     }

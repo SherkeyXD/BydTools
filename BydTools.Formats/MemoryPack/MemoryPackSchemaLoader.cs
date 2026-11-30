@@ -83,7 +83,7 @@ internal static class MemoryPackSchemaLoader
         return new MemoryPackSchema(byTarget, byWrapper, byBasename, kinds, markers, enumWidths, unmanaged);
     }
 
-    private static void AddWrapper(
+    internal static void AddWrapper(
         Dictionary<string, List<MpType>> byTarget,
         Dictionary<string, MpType> byWrapper,
         MpType typeObj)
@@ -288,6 +288,7 @@ internal static class MemoryPackSchemaLoader
                 bool hasDeserialize = false;
                 MpMember[] wire = [];
                 string? parentType = null;
+                string? unionKey = null;
                 MpMember[]? memorypackWire = null;
 
                 int propCount = reader.ReadMapHeader();
@@ -309,6 +310,8 @@ internal static class MemoryPackSchemaLoader
                         wire = ReadMembersMsgPack(ref reader, kinds);
                     else if (prop.SequenceEqual("parent_type"u8))
                         parentType = SchemaFile.ReadNullableString(ref reader);
+                    else if (prop.SequenceEqual("union_key"u8))
+                        unionKey = SchemaFile.ReadNullableString(ref reader);
                     else if (prop.SequenceEqual("memorypack_wire"u8))
                     {
                         MpMember[] mp = ReadMembersMsgPack(ref reader, kinds);
@@ -332,6 +335,7 @@ internal static class MemoryPackSchemaLoader
                     Wire = wire,
                     SerializeMarker = markers.Contains(target),
                     ParentType = parentType,
+                    UnionKey = unionKey,
                     MemorypackWire = memorypackWire,
                 });
             }
@@ -341,7 +345,7 @@ internal static class MemoryPackSchemaLoader
             throw new InvalidDataException("schemas export has no wrappers array.");
     }
 
-    private static MpMember[] ReadMembersMsgPack(ref MessagePackReader reader, Dictionary<string, string> kinds)
+    internal static MpMember[] ReadMembersMsgPack(ref MessagePackReader reader, Dictionary<string, string> kinds)
     {
         if (reader.NextMessagePackType != MessagePackType.Array)
         {
@@ -362,6 +366,8 @@ internal static class MemoryPackSchemaLoader
             string? name = null;
             string? type = null;
             string? encoding = null;
+            int? pairMidPad = null;
+            int? pairEndPad = null;
             int propCount = reader.ReadMapHeader();
             for (int p = 0; p < propCount; p++)
             {
@@ -377,7 +383,11 @@ internal static class MemoryPackSchemaLoader
                     type = SchemaFile.ReadNullableString(ref reader);
                 else if (prop.SequenceEqual("collection_encoding"u8))
                     encoding = SchemaFile.ReadNullableString(ref reader);
-                else
+                else if (prop.SequenceEqual("pair_mid_pad"u8) && SchemaFile.TryReadInt32(ref reader, out int mp))
+                    pairMidPad = mp;
+                else if (prop.SequenceEqual("pair_end_pad"u8) && SchemaFile.TryReadInt32(ref reader, out int ep))
+                    pairEndPad = ep;
+                else if (!prop.SequenceEqual("pair_mid_pad"u8) && !prop.SequenceEqual("pair_end_pad"u8))
                     reader.Skip();
             }
 
@@ -390,6 +400,8 @@ internal static class MemoryPackSchemaLoader
                 Type = type,
                 Kind = MemoryPackSchema.Classify(type, kinds),
                 CollectionEncoding = MpCollectionEncodingParser.Parse(encoding),
+                PairMidPad = pairMidPad,
+                PairEndPad = pairEndPad,
             });
         }
 
@@ -436,7 +448,7 @@ internal static class MemoryPackSchemaLoader
         }
     }
 
-    private static void AddEnumWidth(Dictionary<string, byte> enumWidths, string? name, int? width)
+    internal static void AddEnumWidth(Dictionary<string, byte> enumWidths, string? name, int? width)
     {
         if (name == null || width is not (1 or 2 or 4 or 8))
             return;
@@ -447,7 +459,7 @@ internal static class MemoryPackSchemaLoader
             enumWidths.TryAdd(name[(sep + 1)..], w);
     }
 
-    private static void ApplyUnmanagedMsgPack(ref MessagePackReader reader, Dictionary<string, MpUnmanagedLayout> unmanaged)
+    internal static void ApplyUnmanagedMsgPack(ref MessagePackReader reader, Dictionary<string, MpUnmanagedLayout> unmanaged)
     {
         if (reader.NextMessagePackType != MessagePackType.Array)
         {
@@ -466,6 +478,10 @@ internal static class MemoryPackSchemaLoader
 
             string? name = null;
             int payload = 0;
+            int? alignment = null;
+            string? wrapperKind = null;
+            int? flagField = null;
+            int? valueField = null;
             string? encoding = null;
             List<MpUnmanagedField>? fields = null;
             int propCount = reader.ReadMapHeader();
@@ -481,19 +497,27 @@ internal static class MemoryPackSchemaLoader
                     name = SchemaFile.ReadNullableString(ref reader);
                 else if (prop.SequenceEqual("payload_size"u8))
                     SchemaFile.TryReadInt32(ref reader, out payload);
+                else if (prop.SequenceEqual("alignment"u8) && SchemaFile.TryReadInt32(ref reader, out int align))
+                    alignment = align;
+                else if (prop.SequenceEqual("wrapper_kind"u8))
+                    wrapperKind = SchemaFile.ReadNullableString(ref reader);
+                else if (prop.SequenceEqual("flag_field"u8) && SchemaFile.TryReadInt32(ref reader, out int ff))
+                    flagField = ff;
+                else if (prop.SequenceEqual("value_field"u8) && SchemaFile.TryReadInt32(ref reader, out int vf))
+                    valueField = vf;
                 else if (prop.SequenceEqual("collection_encoding"u8))
                     encoding = SchemaFile.ReadNullableString(ref reader);
                 else if (prop.SequenceEqual("fields"u8))
                     fields = ReadUnmanagedFieldsMsgPack(ref reader);
-                else
+                else if (!prop.SequenceEqual("alignment"u8) && !prop.SequenceEqual("flag_field"u8) && !prop.SequenceEqual("value_field"u8))
                     reader.Skip();
             }
 
-            AddUnmanagedLayout(unmanaged, name, payload, fields, encoding);
+            AddUnmanagedLayout(unmanaged, name, payload, alignment, wrapperKind, flagField, valueField, fields, encoding);
         }
     }
 
-    private static List<MpUnmanagedField>? ReadUnmanagedFieldsMsgPack(ref MessagePackReader reader)
+    internal static List<MpUnmanagedField>? ReadUnmanagedFieldsMsgPack(ref MessagePackReader reader)
     {
         if (reader.NextMessagePackType != MessagePackType.Array)
         {
@@ -551,21 +575,30 @@ internal static class MemoryPackSchemaLoader
         return fields;
     }
 
-    private static void AddUnmanagedLayout(
+    internal static void AddUnmanagedLayout(
         Dictionary<string, MpUnmanagedLayout> unmanaged,
         string? name,
         int payload,
+        int? alignment,
+        string? wrapperKind,
+        int? flagField,
+        int? valueField,
         List<MpUnmanagedField>? fields,
         string? encoding)
     {
         if (name == null || payload <= 0)
             return;
 
+        MpUnmanagedField[] ordered = fields?.OrderBy(static f => f.Offset).ToArray() ?? [];
         var layout = new MpUnmanagedLayout
         {
             TypeName = name,
             PayloadSize = payload,
-            Fields = fields?.OrderBy(static f => f.Offset).ToArray() ?? [],
+            Alignment = alignment,
+            WrapperKind = MpUnmanagedWrapperKindParser.Parse(wrapperKind),
+            FlagFieldIndex = flagField,
+            ValueFieldIndex = valueField,
+            Fields = ordered,
             CollectionEncoding = MpCollectionEncodingParser.Parse(encoding),
         };
         unmanaged[name] = layout;

@@ -63,7 +63,12 @@ public sealed class MemoryPackRootResolver
         return false;
     }
 
-    public bool TryIdentifyRoot(string relativePath, ReadOnlySpan<byte> data, out string? targetType, out string? error)
+    public bool TryIdentifyRoot(
+        string relativePath,
+        ReadOnlySpan<byte> data,
+        out string? targetType,
+        out string? error,
+        MemoryPackDecodeOptions? options = null)
     {
         targetType = null;
         error = null;
@@ -71,6 +76,8 @@ public sealed class MemoryPackRootResolver
         string basename = Path.GetFileNameWithoutExtension(normalized);
         int? header = PeekMemberCount(data);
         var candidates = new List<string>();
+        bool strict = options?.StrictSchema == true;
+        MemoryPackFallbackAudit? audit = options?.Audit;
 
         void Consider(string? name)
         {
@@ -79,11 +86,34 @@ public sealed class MemoryPackRootResolver
             candidates.Add(name);
         }
 
+        if (_schema.ByBasename.TryGetValue(basename, out var exactList) && exactList.Count > 0)
+        {
+            string? exact = Prefer(exactList);
+            if (exact != null)
+            {
+                int? wire = _schema.WireLength(exact);
+                if (header is null || wire is null || wire == header || header < wire)
+                {
+                    targetType = exact;
+                    return true;
+                }
+
+                Consider(exact);
+            }
+        }
+
+        if (strict)
+        {
+            error = $"Strict schema mode: no exact type_index basename for \"{basename}\" (\"{relativePath}\").";
+            return false;
+        }
+
         if (TryBasename(basename, folderHint: null, out string? named, out _) && named != null)
         {
             int? wire = _schema.WireLength(named);
             if (header is null || wire is null || wire == header || header < wire)
             {
+                audit?.Record("root_basename_heuristic", $"{basename} -> {named}");
                 targetType = named;
                 return true;
             }
@@ -108,6 +138,7 @@ public sealed class MemoryPackRootResolver
         string? matching = UniqueWireMatch(candidates, header);
         if (matching != null)
         {
+            audit?.Record("root_folder_heuristic", $"{relativePath} -> {matching}");
             targetType = matching;
             return true;
         }
@@ -115,12 +146,14 @@ public sealed class MemoryPackRootResolver
         string? scored = ScorePathTypes(relativePath, header);
         if (scored != null)
         {
+            audit?.Record("root_token_score_heuristic", $"{relativePath} -> {scored}");
             targetType = scored;
             return true;
         }
 
         if (candidates.Count == 1)
         {
+            audit?.Record("root_single_candidate_heuristic", $"{relativePath} -> {candidates[0]}");
             targetType = candidates[0];
             return true;
         }
