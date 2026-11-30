@@ -86,13 +86,40 @@ public sealed class MemoryPackRootResolver
             candidates.Add(name);
         }
 
+        bool MatchesHeader(string candidate)
+        {
+            int? wire = _schema.WireLength(candidate);
+            return header is null || wire is null || wire == header || header < wire;
+        }
+
+        string relStem = NormalizeJsonDataStem(normalized);
+        MpRootRules? rules = _schema.RootRules;
+
+        // 1. Native exact relative path (e.g. "Interactive/InteractiveTable").
+        if (rules != null
+            && rules.ExactPaths.TryGetValue(relStem, out string? exactPathType)
+            && MatchesHeader(exactPathType))
+        {
+            targetType = exactPathType;
+            return true;
+        }
+
+        // 2. Native exact filename stem (e.g. "GameplayConfigMissionAreaTable").
+        if (rules != null
+            && rules.Basenames.TryGetValue(basename, out string? ruleBasenameType)
+            && MatchesHeader(ruleBasenameType))
+        {
+            targetType = ruleBasenameType;
+            return true;
+        }
+
+        // 3. Exact C# type basename from type_index / schema-bundle.
         if (_schema.ByBasename.TryGetValue(basename, out var exactList) && exactList.Count > 0)
         {
             string? exact = Prefer(exactList);
             if (exact != null)
             {
-                int? wire = _schema.WireLength(exact);
-                if (header is null || wire is null || wire == header || header < wire)
+                if (MatchesHeader(exact))
                 {
                     targetType = exact;
                     return true;
@@ -102,9 +129,17 @@ public sealed class MemoryPackRootResolver
             }
         }
 
+        // 4. Native longest directory prefix (e.g. "SpawnerConfig/...").
+        if (rules != null
+            && TryMatchDirPrefix(rules, relStem, MatchesHeader, out string? dirPrefixType))
+        {
+            targetType = dirPrefixType;
+            return true;
+        }
+
         if (strict)
         {
-            error = $"Strict schema mode: no exact type_index basename for \"{basename}\" (\"{relativePath}\").";
+            error = $"Strict schema mode: no schema root rule or exact basename for \"{basename}\" (\"{relativePath}\").";
             return false;
         }
 
@@ -172,6 +207,56 @@ public sealed class MemoryPackRootResolver
         if (b == 250)
             return data.Length >= 5 ? BitConverter.ToInt32(data[1..]) : null;
         return b;
+    }
+
+    private static string NormalizeJsonDataStem(string normalizedPath)
+    {
+        string s = normalizedPath.TrimStart('/');
+        if (s.StartsWith("Data/Json/", StringComparison.OrdinalIgnoreCase))
+            s = s["Data/Json/".Length..];
+        else if (s.StartsWith("Json/", StringComparison.OrdinalIgnoreCase))
+            s = s["Json/".Length..];
+        if (s.EndsWith(".json", StringComparison.OrdinalIgnoreCase))
+            s = s[..^".json".Length];
+        return s.TrimStart('/');
+    }
+
+    private static bool TryMatchDirPrefix(
+        MpRootRules rules,
+        string relStem,
+        Func<string, bool> matchesHeader,
+        out string? targetType)
+    {
+        targetType = null;
+        if (rules.DirPrefixes.Count == 0)
+            return false;
+
+        int slash = relStem.LastIndexOf('/');
+        while (slash > 0)
+        {
+            string dir = relStem[..slash];
+            if (rules.DirPrefixes.TryGetValue(dir, out string? candidate) && matchesHeader(candidate))
+            {
+                targetType = candidate;
+                return true;
+            }
+
+            // Also check the leaf segment of this directory (e.g. "SpawnerConfig" in "Sub/SpawnerConfig/foo").
+            int prevSlash = dir.LastIndexOf('/');
+            if (prevSlash >= 0)
+            {
+                string seg = dir[(prevSlash + 1)..];
+                if (rules.DirPrefixes.TryGetValue(seg, out string? segCandidate) && matchesHeader(segCandidate))
+                {
+                    targetType = segCandidate;
+                    return true;
+                }
+            }
+
+            slash = prevSlash;
+        }
+
+        return false;
     }
 
     internal static HashSet<string> Tokens(string text)

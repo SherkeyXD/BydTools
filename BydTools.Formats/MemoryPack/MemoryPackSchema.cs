@@ -132,6 +132,25 @@ public sealed class MpUnmanagedLayout
     public MpCollectionEncoding CollectionEncoding { get; init; }
 }
 
+public sealed class MpRootRules
+{
+    public IReadOnlyDictionary<string, string> ExactPaths { get; }
+    public IReadOnlyDictionary<string, string> DirPrefixes { get; }
+    public IReadOnlyDictionary<string, string> Basenames { get; }
+
+    public MpRootRules(
+        Dictionary<string, string> exactPaths,
+        Dictionary<string, string> dirPrefixes,
+        Dictionary<string, string> basenames)
+    {
+        ExactPaths = exactPaths;
+        DirPrefixes = dirPrefixes;
+        Basenames = basenames;
+    }
+
+    public bool IsEmpty => ExactPaths.Count == 0 && DirPrefixes.Count == 0 && Basenames.Count == 0;
+}
+
 public sealed class MemoryPackSchema
 {
     private readonly Dictionary<string, List<MpType>> _byTarget;
@@ -141,6 +160,7 @@ public sealed class MemoryPackSchema
     private readonly Dictionary<string, string> _kinds;
     private readonly Dictionary<string, byte> _enumWidth;
     private readonly Dictionary<string, MpUnmanagedLayout> _unmanaged;
+    private readonly MpRootRules? _rootRules;
     private readonly object _tagGate = new();
     private readonly Dictionary<string, List<MpType>> _childrenByParent = new(StringComparer.Ordinal);
     private readonly Dictionary<string, MpType[]> _descendants = new(StringComparer.Ordinal);
@@ -152,7 +172,8 @@ public sealed class MemoryPackSchema
         Dictionary<string, string> kinds,
         HashSet<string> markers,
         Dictionary<string, byte> enumWidth,
-        Dictionary<string, MpUnmanagedLayout> unmanaged)
+        Dictionary<string, MpUnmanagedLayout> unmanaged,
+        MpRootRules? rootRules = null)
     {
         _byTarget = byTarget;
         _byWrapper = byWrapper;
@@ -161,12 +182,14 @@ public sealed class MemoryPackSchema
         _markers = markers;
         _enumWidth = enumWidth;
         _unmanaged = unmanaged;
+        _rootRules = rootRules;
         IndexDerivedTypes();
         RootResolver = new MemoryPackRootResolver(this);
     }
 
     internal IReadOnlyDictionary<string, List<MpType>> ByTarget => _byTarget;
     internal IReadOnlyDictionary<string, List<string>> ByBasename => _byBasename;
+    internal MpRootRules? RootRules => _rootRules;
 
     public MemoryPackRootResolver RootResolver { get; }
 
@@ -225,6 +248,9 @@ public sealed class MemoryPackSchema
 
     public MpKind KindOf(string type)
     {
+        if (type == "UnityEngine.AnimationCurve" && _byTarget.ContainsKey(type))
+            return MpKind.Object;
+
         MpKind kind = Classify(type, _kinds);
         if (kind is not MpKind.Object)
             return kind;

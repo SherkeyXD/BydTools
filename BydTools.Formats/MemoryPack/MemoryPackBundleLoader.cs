@@ -37,6 +37,7 @@ internal static class MemoryPackBundleLoader
         var enumWidths = new Dictionary<string, byte>(StringComparer.Ordinal);
         var unmanaged = new Dictionary<string, MpUnmanagedLayout>(StringComparer.Ordinal);
         var unions = new Dictionary<string, IReadOnlyDictionary<int, string>>(StringComparer.Ordinal);
+        MpRootRules? rootRules = null;
         var rawTypes = new List<RawBundleType>();
 
         int rootCount = reader.ReadMapHeader();
@@ -56,6 +57,8 @@ internal static class MemoryPackBundleLoader
                 ReadStringMap(ref reader, kinds);
             else if (key.SequenceEqual("by_basename"u8))
                 ReadBasenameMap(ref reader, byBasename);
+            else if (key.SequenceEqual("root_rules"u8))
+                rootRules = ReadRootRules(ref reader);
             else if (key.SequenceEqual("enums"u8))
                 ReadEnumsMap(ref reader, enumWidths);
             else if (key.SequenceEqual("unmanaged"u8))
@@ -97,8 +100,42 @@ internal static class MemoryPackBundleLoader
             });
         }
 
-        var schema = new MemoryPackSchema(byTarget, byWrapper, byBasename, kinds, markers, enumWidths, unmanaged);
+        var schema = new MemoryPackSchema(byTarget, byWrapper, byBasename, kinds, markers, enumWidths, unmanaged, rootRules);
         return (schema, unions);
+    }
+
+    private static MpRootRules? ReadRootRules(ref MessagePackReader reader)
+    {
+        if (reader.NextMessagePackType != MessagePackType.Map)
+        {
+            reader.Skip();
+            return null;
+        }
+
+        var exactPaths = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+        var dirPrefixes = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+        var basenames = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+        int count = reader.ReadMapHeader();
+        for (int i = 0; i < count; i++)
+        {
+            if (!SchemaFile.TryReadKeySpan(ref reader, out var key))
+            {
+                reader.Skip();
+                continue;
+            }
+
+            if (key.SequenceEqual("exact_paths"u8))
+                ReadStringMap(ref reader, exactPaths);
+            else if (key.SequenceEqual("dir_prefixes"u8))
+                ReadStringMap(ref reader, dirPrefixes);
+            else if (key.SequenceEqual("basenames"u8))
+                ReadStringMap(ref reader, basenames);
+            else
+                reader.Skip();
+        }
+
+        var rules = new MpRootRules(exactPaths, dirPrefixes, basenames);
+        return rules.IsEmpty ? null : rules;
     }
 
     private static MpMember[] FinalizeMembers(RawBundleMember[] rawMembers, Dictionary<string, string> kinds)

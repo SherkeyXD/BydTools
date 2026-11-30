@@ -462,6 +462,11 @@ public sealed class MemoryPackDecoder
                 WriteVecInt(writer, reader.ReadInt32(), reader.ReadInt32(), reader.ReadInt32());
                 break;
             case MpKind.AnimationCurve:
+                if (_strict)
+                {
+                    throw new MemoryPackTypeException(
+                        "Strict schema mode: UnityEngine.AnimationCurve is not defined in schema.");
+                }
                 _audit?.Record("hardcoded_animation_curve", "UnityEngine.AnimationCurve");
                 WriteUnityAnimationCurve(ref reader, writer);
                 break;
