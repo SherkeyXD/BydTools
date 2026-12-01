@@ -17,10 +17,12 @@ public sealed class MemoryPackRootResolver
     private readonly MemoryPackSchema _schema;
     private readonly List<(HashSet<string> Tokens, string Name, int? Wire)> _basenameTokenIndex = [];
     private readonly List<(HashSet<string> Tokens, int Wire, bool Marker, string Name)> _targetTokenIndex = [];
+    private readonly (bool AnyDepth, string[] Segments, int ConcreteChars, string Pattern, string Target)[] _sortedPathPatterns;
 
     internal MemoryPackRootResolver(MemoryPackSchema schema)
     {
         _schema = schema;
+        _sortedPathPatterns = BuildSortedPathPatterns(schema.RootRules);
         BuildTokenIndexes();
     }
 
@@ -63,7 +65,12 @@ public sealed class MemoryPackRootResolver
         return false;
     }
 
-    public bool TryIdentifyRoot(string relativePath, ReadOnlySpan<byte> data, out string? targetType, out string? error)
+    public bool TryIdentifyRoot(
+        string relativePath,
+        ReadOnlySpan<byte> data,
+        out string? targetType,
+        out string? error,
+        MemoryPackDecodeOptions? options = null)
     {
         targetType = null;
         error = null;
@@ -71,6 +78,8 @@ public sealed class MemoryPackRootResolver
         string basename = Path.GetFileNameWithoutExtension(normalized);
         int? header = PeekMemberCount(data);
         var candidates = new List<string>();
+        bool strict = options?.StrictSchema == true;
+        MemoryPackFallbackAudit? audit = options?.Audit;
 
         void Consider(string? name)
         {
@@ -79,11 +88,87 @@ public sealed class MemoryPackRootResolver
             candidates.Add(name);
         }
 
+        bool MatchesHeader(string candidate)
+        {
+            int? wire = _schema.WireLength(candidate);
+            return header is null || wire is null || wire == header || header < wire;
+        }
+
+        bool MatchesExactHeader(string candidate)
+        {
+            int? wire = _schema.WireLength(candidate);
+            return header is null || wire is null || wire == header;
+        }
+
+        string relStem = NormalizeJsonDataStem(normalized);
+        MpRootRules? rules = _schema.RootRules;
+
+        // 1. Native exact relative path (e.g. "Interactive/InteractiveTable").
+        if (rules != null
+            && rules.ExactPaths.TryGetValue(relStem, out string? exactPathType)
+            && MatchesHeader(exactPathType))
+        {
+            targetType = exactPathType;
+            return true;
+        }
+
+        // 2. Native placeholder path pattern (e.g. "NavMesh/*/LunaArea",
+        //    "LevelGenForRuntime/FactoryChapterSimpleData/FactoryChapterSimpleData_*",
+        //    "**/anim_cfg_*"). Require exact wire match for wildcard-depth "**/..." patterns.
+        if (_sortedPathPatterns.Length > 0
+            && TryMatchPathPattern(relStem, MatchesHeader, MatchesExactHeader, out string? patternType))
+        {
+            targetType = patternType;
+            return true;
+        }
+
+        // 3. Native exact filename stem (e.g. "GameplayConfigMissionAreaTable").
+        if (rules != null
+            && rules.Basenames.TryGetValue(basename, out string? ruleBasenameType)
+            && MatchesHeader(ruleBasenameType))
+        {
+            targetType = ruleBasenameType;
+            return true;
+        }
+
+        // 4. Exact C# type basename from type_index / schema-bundle.
+        if (_schema.ByBasename.TryGetValue(basename, out var exactList) && exactList.Count > 0)
+        {
+            string? exact = Prefer(exactList);
+            if (exact != null)
+            {
+                if (MatchesHeader(exact))
+                {
+                    targetType = exact;
+                    return true;
+                }
+
+                Consider(exact);
+            }
+        }
+
+        // 5. Native longest directory prefix (e.g. "SpawnerConfig/...").
+        // Require exact wire length match so a parent folder rule cannot hijack a
+        // shorter unrelated file inside a nested subfolder.
+        if (rules != null
+            && TryMatchDirPrefix(rules, relStem, MatchesExactHeader, out string? dirPrefixType))
+        {
+            targetType = dirPrefixType;
+            return true;
+        }
+
+        if (strict)
+        {
+            error = $"Strict schema mode: no schema root rule or exact basename for \"{basename}\" (\"{relativePath}\").";
+            return false;
+        }
+
         if (TryBasename(basename, folderHint: null, out string? named, out _) && named != null)
         {
             int? wire = _schema.WireLength(named);
             if (header is null || wire is null || wire == header || header < wire)
             {
+                audit?.Record("root_basename_heuristic", $"{basename} -> {named}");
                 targetType = named;
                 return true;
             }
@@ -108,6 +193,7 @@ public sealed class MemoryPackRootResolver
         string? matching = UniqueWireMatch(candidates, header);
         if (matching != null)
         {
+            audit?.Record("root_folder_heuristic", $"{relativePath} -> {matching}");
             targetType = matching;
             return true;
         }
@@ -115,12 +201,14 @@ public sealed class MemoryPackRootResolver
         string? scored = ScorePathTypes(relativePath, header);
         if (scored != null)
         {
+            audit?.Record("root_token_score_heuristic", $"{relativePath} -> {scored}");
             targetType = scored;
             return true;
         }
 
         if (candidates.Count == 1)
         {
+            audit?.Record("root_single_candidate_heuristic", $"{relativePath} -> {candidates[0]}");
             targetType = candidates[0];
             return true;
         }
@@ -139,6 +227,171 @@ public sealed class MemoryPackRootResolver
         if (b == 250)
             return data.Length >= 5 ? BitConverter.ToInt32(data[1..]) : null;
         return b;
+    }
+
+    private static string NormalizeJsonDataStem(string normalizedPath)
+    {
+        string s = normalizedPath.TrimStart('/');
+        if (s.StartsWith("Data/Json/", StringComparison.OrdinalIgnoreCase))
+            s = s["Data/Json/".Length..];
+        else if (s.StartsWith("Json/", StringComparison.OrdinalIgnoreCase))
+            s = s["Json/".Length..];
+        if (s.EndsWith(".json", StringComparison.OrdinalIgnoreCase))
+            s = s[..^".json".Length];
+        return s.TrimStart('/');
+    }
+
+    private static bool TryMatchDirPrefix(
+        MpRootRules rules,
+        string relStem,
+        Func<string, bool> matchesHeader,
+        out string? targetType)
+    {
+        targetType = null;
+        if (rules.DirPrefixes.Count == 0)
+            return false;
+
+        int slash = relStem.LastIndexOf('/');
+        while (slash > 0)
+        {
+            string dir = relStem[..slash];
+            if (rules.DirPrefixes.TryGetValue(dir, out string? candidate) && matchesHeader(candidate))
+            {
+                targetType = candidate;
+                return true;
+            }
+
+            // Also check the leaf segment of this directory (e.g. "SpawnerConfig" in "Sub/SpawnerConfig/foo").
+            int prevSlash = dir.LastIndexOf('/');
+            if (prevSlash >= 0)
+            {
+                string seg = dir[(prevSlash + 1)..];
+                if (rules.DirPrefixes.TryGetValue(seg, out string? segCandidate) && matchesHeader(segCandidate))
+                {
+                    targetType = segCandidate;
+                    return true;
+                }
+            }
+
+            slash = prevSlash;
+        }
+
+        return false;
+    }
+
+    private static (bool AnyDepth, string[] Segments, int ConcreteChars, string Pattern, string Target)[] BuildSortedPathPatterns(
+        MpRootRules? rules)
+    {
+        if (rules == null || rules.PathPatterns.Count == 0)
+            return [];
+
+        var list = new List<(bool AnyDepth, string[] Segments, int ConcreteChars, string Pattern, string Target)>(rules.PathPatterns.Count);
+        foreach (var (pattern, target) in rules.PathPatterns)
+        {
+            bool anyDepth = pattern.StartsWith("**/", StringComparison.Ordinal);
+            string body = anyDepth ? pattern["**/".Length..] : pattern;
+            string[] segments = body.Split('/', StringSplitOptions.RemoveEmptyEntries);
+            if (segments.Length == 0)
+                continue;
+            int concrete = 0;
+            foreach (char ch in body)
+            {
+                if (ch is not '*' and not '/')
+                    concrete++;
+            }
+            list.Add((anyDepth, segments, concrete, pattern, target));
+        }
+
+        list.Sort((a, b) =>
+        {
+            int depthCmp = a.AnyDepth.CompareTo(b.AnyDepth);
+            if (depthCmp != 0)
+                return depthCmp;
+            int segCmp = b.Segments.Length.CompareTo(a.Segments.Length);
+            if (segCmp != 0)
+                return segCmp;
+            int charCmp = b.ConcreteChars.CompareTo(a.ConcreteChars);
+            if (charCmp != 0)
+                return charCmp;
+            return string.CompareOrdinal(a.Pattern, b.Pattern);
+        });
+        return [.. list];
+    }
+
+    private bool TryMatchPathPattern(
+        string relStem,
+        Func<string, bool> matchesHeader,
+        Func<string, bool> matchesExactHeader,
+        out string? targetType)
+    {
+        targetType = null;
+        string[] relSegments = relStem.Split('/', StringSplitOptions.RemoveEmptyEntries);
+        if (relSegments.Length == 0)
+            return false;
+
+        foreach (var (anyDepth, patSegments, _, _, candidate) in _sortedPathPatterns)
+        {
+            if (anyDepth ? relSegments.Length < patSegments.Length : relSegments.Length != patSegments.Length)
+                continue;
+
+            int offset = anyDepth ? relSegments.Length - patSegments.Length : 0;
+            bool allMatch = true;
+            for (int i = 0; i < patSegments.Length; i++)
+            {
+                if (!MatchSegmentGlob(patSegments[i], relSegments[offset + i]))
+                {
+                    allMatch = false;
+                    break;
+                }
+            }
+
+            if (allMatch && (anyDepth ? matchesExactHeader(candidate) : matchesHeader(candidate)))
+            {
+                targetType = candidate;
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    private static bool MatchSegmentGlob(string pattern, string text)
+    {
+        if (pattern == "*")
+            return true;
+        if (!pattern.Contains('*', StringComparison.Ordinal))
+            return string.Equals(pattern, text, StringComparison.OrdinalIgnoreCase);
+
+        int p = 0;
+        int t = 0;
+        int starIdx = -1;
+        int matchIdx = 0;
+        while (t < text.Length)
+        {
+            if (p < pattern.Length && (pattern[p] == text[t] || char.ToUpperInvariant(pattern[p]) == char.ToUpperInvariant(text[t])))
+            {
+                p++;
+                t++;
+            }
+            else if (p < pattern.Length && pattern[p] == '*')
+            {
+                starIdx = p++;
+                matchIdx = t;
+            }
+            else if (starIdx >= 0)
+            {
+                p = starIdx + 1;
+                t = ++matchIdx;
+            }
+            else
+            {
+                return false;
+            }
+        }
+
+        while (p < pattern.Length && pattern[p] == '*')
+            p++;
+        return p == pattern.Length;
     }
 
     internal static HashSet<string> Tokens(string text)

@@ -54,6 +54,24 @@ internal static class MpCollectionEncodingParser
         };
 }
 
+public enum MpUnmanagedWrapperKind : byte
+{
+    None,
+    Nullable,
+    Optional,
+}
+
+internal static class MpUnmanagedWrapperKindParser
+{
+    public static MpUnmanagedWrapperKind Parse(string? value) =>
+        value switch
+        {
+            "nullable" => MpUnmanagedWrapperKind.Nullable,
+            "optional" => MpUnmanagedWrapperKind.Optional,
+            _ => MpUnmanagedWrapperKind.None,
+        };
+}
+
 public sealed class MpMember
 {
     public required string Name { get; init; }
@@ -64,6 +82,10 @@ public sealed class MpMember
     /// <c>memcpy</c> is i32 count then <c>count * payload_size</c> with no per-element header.
     /// </summary>
     public MpCollectionEncoding CollectionEncoding { get; init; }
+    /// <summary>Pre-computed dictionary KV pair mid-padding when emitted by schema-bundle.</summary>
+    public int? PairMidPad { get; init; }
+    /// <summary>Pre-computed dictionary KV pair end-padding when emitted by schema-bundle.</summary>
+    public int? PairEndPad { get; init; }
 }
 
 /// <summary>One <c>*ForMemoryPack</c> wrapper. <see cref="Wire"/> is the exporter wire_order.</summary>
@@ -76,6 +98,8 @@ public sealed class MpType
     public bool SerializeMarker { get; set; }
     /// <summary>Exporter <c>parent_type</c>. Union fallback collects wrappers with this parent.</summary>
     public string? ParentType { get; init; }
+    /// <summary>Canonical key in <c>union-map</c> / <c>bundle.unions</c> when recovered natively.</summary>
+    public string? UnionKey { get; init; }
     /// <summary>
     /// Nested MemoryPack <c>TFormatter</c> members (UTF-8 strings). Used when a
     /// field's <c>collection_encoding</c> is <c>memorypack</c> (<c>ReadValue&lt;T&gt;</c>).
@@ -91,17 +115,44 @@ public sealed class MpUnmanagedField
     public int? Size { get; init; }
 }
 
-/// <summary>Valuetype memcpy payload from <c>unmanaged.json</c> (no object header).</summary>
+/// <summary>Valuetype memcpy payload from <c>unmanaged.json</c> or <c>schema-bundle</c> (no object header).</summary>
 public sealed class MpUnmanagedLayout
 {
     public required string TypeName { get; init; }
     public required int PayloadSize { get; init; }
+    public int? Alignment { get; init; }
+    public MpUnmanagedWrapperKind WrapperKind { get; init; }
+    public int? FlagFieldIndex { get; init; }
+    public int? ValueFieldIndex { get; init; }
     public required MpUnmanagedField[] Fields { get; init; }
     /// <summary>
     /// Native <c>T[]</c> / <c>List&lt;T&gt;</c> encoding from schema <c>unmanaged.json</c>.
     /// <c>memcpy</c> is i32 count then <c>count * PayloadSize</c> with no per-element object header.
     /// </summary>
     public MpCollectionEncoding CollectionEncoding { get; init; }
+}
+
+public sealed class MpRootRules
+{
+    public IReadOnlyDictionary<string, string> ExactPaths { get; }
+    public IReadOnlyDictionary<string, string> PathPatterns { get; }
+    public IReadOnlyDictionary<string, string> DirPrefixes { get; }
+    public IReadOnlyDictionary<string, string> Basenames { get; }
+
+    public MpRootRules(
+        Dictionary<string, string> exactPaths,
+        Dictionary<string, string> dirPrefixes,
+        Dictionary<string, string> basenames,
+        Dictionary<string, string>? pathPatterns = null)
+    {
+        ExactPaths = exactPaths;
+        PathPatterns = pathPatterns ?? new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+        DirPrefixes = dirPrefixes;
+        Basenames = basenames;
+    }
+
+    public bool IsEmpty =>
+        ExactPaths.Count == 0 && PathPatterns.Count == 0 && DirPrefixes.Count == 0 && Basenames.Count == 0;
 }
 
 public sealed class MemoryPackSchema
@@ -113,6 +164,7 @@ public sealed class MemoryPackSchema
     private readonly Dictionary<string, string> _kinds;
     private readonly Dictionary<string, byte> _enumWidth;
     private readonly Dictionary<string, MpUnmanagedLayout> _unmanaged;
+    private readonly MpRootRules? _rootRules;
     private readonly object _tagGate = new();
     private readonly Dictionary<string, List<MpType>> _childrenByParent = new(StringComparer.Ordinal);
     private readonly Dictionary<string, MpType[]> _descendants = new(StringComparer.Ordinal);
@@ -124,7 +176,8 @@ public sealed class MemoryPackSchema
         Dictionary<string, string> kinds,
         HashSet<string> markers,
         Dictionary<string, byte> enumWidth,
-        Dictionary<string, MpUnmanagedLayout> unmanaged)
+        Dictionary<string, MpUnmanagedLayout> unmanaged,
+        MpRootRules? rootRules = null)
     {
         _byTarget = byTarget;
         _byWrapper = byWrapper;
@@ -133,17 +186,23 @@ public sealed class MemoryPackSchema
         _markers = markers;
         _enumWidth = enumWidth;
         _unmanaged = unmanaged;
+        _rootRules = rootRules;
         IndexDerivedTypes();
         RootResolver = new MemoryPackRootResolver(this);
     }
 
     internal IReadOnlyDictionary<string, List<MpType>> ByTarget => _byTarget;
     internal IReadOnlyDictionary<string, List<string>> ByBasename => _byBasename;
+    internal MpRootRules? RootRules => _rootRules;
 
     public MemoryPackRootResolver RootResolver { get; }
 
     public static MemoryPackSchema Load(string schemasPath, string typeIndexPath) =>
         MemoryPackSchemaLoader.Load(schemasPath, typeIndexPath);
+
+    public static (MemoryPackSchema Schema, IReadOnlyDictionary<string, IReadOnlyDictionary<int, string>> UnionMaps)
+        LoadBundle(string bundlePath) =>
+        MemoryPackBundleLoader.Load(bundlePath);
 
     internal static MemoryPackSchema LoadFromBytes(
         ReadOnlyMemory<byte> schemasData,
@@ -181,10 +240,21 @@ public sealed class MemoryPackSchema
     }
 
     public bool TryIdentifyRoot(string relativePath, ReadOnlySpan<byte> data, out string? targetType, out string? error) =>
-        RootResolver.TryIdentifyRoot(relativePath, data, out targetType, out error);
+        RootResolver.TryIdentifyRoot(relativePath, data, out targetType, out error, options: null);
+
+    public bool TryIdentifyRoot(
+        string relativePath,
+        ReadOnlySpan<byte> data,
+        MemoryPackDecodeOptions? options,
+        out string? targetType,
+        out string? error) =>
+        RootResolver.TryIdentifyRoot(relativePath, data, out targetType, out error, options);
 
     public MpKind KindOf(string type)
     {
+        if (type == "UnityEngine.AnimationCurve" && _byTarget.ContainsKey(type))
+            return MpKind.Object;
+
         MpKind kind = Classify(type, _kinds);
         if (kind is not MpKind.Object)
             return kind;

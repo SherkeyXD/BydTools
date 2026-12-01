@@ -37,19 +37,22 @@ public sealed class JsonDataHandler : IContentHandler
 
     private readonly MemoryPackSchema _schema;
     private readonly MemoryPackDecoder _decoder;
+    private readonly MemoryPackDecodeOptions? _decodeOptions;
 
-    public JsonDataHandler(BeyondStringPool? pool = null)
-        : this(MemoryPackResources.Schema, MemoryPackResources.UnionMaps, pool)
+    public JsonDataHandler(BeyondStringPool? pool = null, MemoryPackDecodeOptions? decodeOptions = null)
+        : this(MemoryPackResources.Schema, MemoryPackResources.UnionMaps, pool, decodeOptions)
     {
     }
 
     public JsonDataHandler(
         MemoryPackSchema schema,
         IReadOnlyDictionary<string, IReadOnlyDictionary<int, string>>? unionMaps,
-        BeyondStringPool? pool = null)
+        BeyondStringPool? pool = null,
+        MemoryPackDecodeOptions? decodeOptions = null)
     {
         _schema = schema;
-        _decoder = new MemoryPackDecoder(schema, pool, unionMaps);
+        _decodeOptions = decodeOptions;
+        _decoder = new MemoryPackDecoder(schema, pool, unionMaps, decodeOptions);
     }
 
     public bool CanHandle(string relativePath) =>
@@ -66,7 +69,7 @@ public sealed class JsonDataHandler : IContentHandler
                 sink.WriteRaw(relativePath, span);
                 return true;
             default:
-                if (!_schema.TryIdentifyRoot(relativePath, span, out string? root, out string? error))
+                if (!_schema.TryIdentifyRoot(relativePath, span, _decodeOptions, out string? root, out string? error))
                     throw new InvalidDataException(error ?? $"Failed to identify MemoryPack root for \"{relativePath}\".");
 
                 var buffer = t_buffer ??= new ArrayBufferWriter<byte>(16 * 1024);
