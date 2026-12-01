@@ -334,7 +334,7 @@ public sealed class MemoryPackDecoder
                 WriteList(ref reader, listPlan, hint, depth, sandbox, collectionEncoding, writer);
                 break;
             case DictionaryPlan dictPlan:
-                WriteDictionary(ref reader, dictPlan, depth, sandbox, writer, pairMidPad, pairEndPad);
+                WriteDictionary(ref reader, dictPlan, depth, sandbox, collectionEncoding, writer, pairMidPad, pairEndPad);
                 break;
             case NullablePlan nullablePlan:
                 WriteNullable(ref reader, nullablePlan, depth, sandbox, writer);
@@ -1466,6 +1466,7 @@ public sealed class MemoryPackDecoder
         DictionaryPlan plan,
         int depth,
         bool sandbox,
+        MpCollectionEncoding collectionEncoding,
         Utf8JsonWriter? writer,
         int? pairMidPad = null,
         int? pairEndPad = null)
@@ -1495,6 +1496,7 @@ public sealed class MemoryPackDecoder
         TypePlan keyPlan = plan.GetKeyPlan(this);
         TypePlan valuePlan = plan.GetValuePlan(this);
         bool objectKeys = plan.ObjectKeys;
+        bool explicitValueFormatter = collectionEncoding == MpCollectionEncoding.Formatter;
         int midPad = pairMidPad ?? plan.MidPad;
         int endPad = pairEndPad ?? plan.EndPad;
         bool padPairs = (pairMidPad.HasValue || pairEndPad.HasValue) ? (midPad > 0 || endPad > 0) : plan.PadPairs;
@@ -1517,46 +1519,33 @@ public sealed class MemoryPackDecoder
                 {
                     WriteValue(ref reader, key, keyPlan, null, depth + 1, sandbox, MpCollectionEncoding.None, writer: null);
                 }
-
-                if (padPairs)
-                    SkipPad(ref reader, midPad);
-                if (!plan.IsV2)
-                    MaybeConsumeDictionaryValuePresence(ref reader, plan);
-                if (!_strict && plan.ValueUnmanaged != null
-                    && TryWriteUnmanagedFormatter(ref reader, plan.ValueFormatterType, MpUnmanagedWrapperKind.None, depth + 1, sandbox, writer))
-                {
-                    _audit?.Record("dict_unmanaged_formatter_probe", value);
-                }
-                else
-                {
-                    WriteValue(ref reader, value, valuePlan, null, depth + 1, sandbox, MpCollectionEncoding.None, writer);
-                }
-
-                if (padPairs)
-                    SkipPad(ref reader, endPad);
             }
             else
             {
                 writer?.WriteStartArray();
                 WriteValue(ref reader, key, keyPlan, null, depth + 1, sandbox, MpCollectionEncoding.None, writer);
-                if (padPairs)
-                    SkipPad(ref reader, midPad);
-                if (!plan.IsV2)
-                    MaybeConsumeDictionaryValuePresence(ref reader, plan);
-                if (!_strict && plan.ValueUnmanaged != null
-                    && TryWriteUnmanagedFormatter(ref reader, plan.ValueFormatterType, MpUnmanagedWrapperKind.None, depth + 1, sandbox, writer))
-                {
-                    _audit?.Record("dict_unmanaged_formatter_probe", value);
-                }
-                else
-                {
-                    WriteValue(ref reader, value, valuePlan, null, depth + 1, sandbox, MpCollectionEncoding.None, writer);
-                }
-
-                if (padPairs)
-                    SkipPad(ref reader, endPad);
-                writer?.WriteEndArray();
             }
+
+            if (padPairs)
+                SkipPad(ref reader, midPad);
+            if (!plan.IsV2)
+                MaybeConsumeDictionaryValuePresence(ref reader, plan);
+            if (plan.ValueUnmanaged != null
+                && (explicitValueFormatter || !_strict)
+                && TryWriteUnmanagedFormatter(ref reader, plan.ValueFormatterType, MpUnmanagedWrapperKind.None, depth + 1, sandbox, writer))
+            {
+                if (!explicitValueFormatter)
+                    _audit?.Record("dict_unmanaged_formatter_probe", value);
+            }
+            else
+            {
+                WriteValue(ref reader, value, valuePlan, null, depth + 1, sandbox, MpCollectionEncoding.None, writer);
+            }
+
+            if (padPairs)
+                SkipPad(ref reader, endPad);
+            if (!objectKeys)
+                writer?.WriteEndArray();
         }
 
         if (objectKeys)

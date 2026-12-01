@@ -17,7 +17,7 @@ public sealed class MemoryPackRootResolver
     private readonly MemoryPackSchema _schema;
     private readonly List<(HashSet<string> Tokens, string Name, int? Wire)> _basenameTokenIndex = [];
     private readonly List<(HashSet<string> Tokens, int Wire, bool Marker, string Name)> _targetTokenIndex = [];
-    private readonly (string[] Segments, int ConcreteChars, string Pattern, string Target)[] _sortedPathPatterns;
+    private readonly (bool AnyDepth, string[] Segments, int ConcreteChars, string Pattern, string Target)[] _sortedPathPatterns;
 
     internal MemoryPackRootResolver(MemoryPackSchema schema)
     {
@@ -113,9 +113,10 @@ public sealed class MemoryPackRootResolver
         }
 
         // 2. Native placeholder path pattern (e.g. "NavMesh/*/LunaArea",
-        //    "LevelGenForRuntime/FactoryChapterSimpleData/FactoryChapterSimpleData_*").
+        //    "LevelGenForRuntime/FactoryChapterSimpleData/FactoryChapterSimpleData_*",
+        //    "**/anim_cfg_*"). Require exact wire match for wildcard-depth "**/..." patterns.
         if (_sortedPathPatterns.Length > 0
-            && TryMatchPathPattern(relStem, MatchesHeader, out string? patternType))
+            && TryMatchPathPattern(relStem, MatchesHeader, MatchesExactHeader, out string? patternType))
         {
             targetType = patternType;
             return true;
@@ -278,29 +279,34 @@ public sealed class MemoryPackRootResolver
         return false;
     }
 
-    private static (string[] Segments, int ConcreteChars, string Pattern, string Target)[] BuildSortedPathPatterns(
+    private static (bool AnyDepth, string[] Segments, int ConcreteChars, string Pattern, string Target)[] BuildSortedPathPatterns(
         MpRootRules? rules)
     {
         if (rules == null || rules.PathPatterns.Count == 0)
             return [];
 
-        var list = new List<(string[] Segments, int ConcreteChars, string Pattern, string Target)>(rules.PathPatterns.Count);
+        var list = new List<(bool AnyDepth, string[] Segments, int ConcreteChars, string Pattern, string Target)>(rules.PathPatterns.Count);
         foreach (var (pattern, target) in rules.PathPatterns)
         {
-            string[] segments = pattern.Split('/', StringSplitOptions.RemoveEmptyEntries);
+            bool anyDepth = pattern.StartsWith("**/", StringComparison.Ordinal);
+            string body = anyDepth ? pattern["**/".Length..] : pattern;
+            string[] segments = body.Split('/', StringSplitOptions.RemoveEmptyEntries);
             if (segments.Length == 0)
                 continue;
             int concrete = 0;
-            foreach (char ch in pattern)
+            foreach (char ch in body)
             {
                 if (ch is not '*' and not '/')
                     concrete++;
             }
-            list.Add((segments, concrete, pattern, target));
+            list.Add((anyDepth, segments, concrete, pattern, target));
         }
 
         list.Sort((a, b) =>
         {
+            int depthCmp = a.AnyDepth.CompareTo(b.AnyDepth);
+            if (depthCmp != 0)
+                return depthCmp;
             int segCmp = b.Segments.Length.CompareTo(a.Segments.Length);
             if (segCmp != 0)
                 return segCmp;
@@ -315,6 +321,7 @@ public sealed class MemoryPackRootResolver
     private bool TryMatchPathPattern(
         string relStem,
         Func<string, bool> matchesHeader,
+        Func<string, bool> matchesExactHeader,
         out string? targetType)
     {
         targetType = null;
@@ -322,22 +329,23 @@ public sealed class MemoryPackRootResolver
         if (relSegments.Length == 0)
             return false;
 
-        foreach (var (patSegments, _, _, candidate) in _sortedPathPatterns)
+        foreach (var (anyDepth, patSegments, _, _, candidate) in _sortedPathPatterns)
         {
-            if (patSegments.Length != relSegments.Length)
+            if (anyDepth ? relSegments.Length < patSegments.Length : relSegments.Length != patSegments.Length)
                 continue;
 
+            int offset = anyDepth ? relSegments.Length - patSegments.Length : 0;
             bool allMatch = true;
             for (int i = 0; i < patSegments.Length; i++)
             {
-                if (!MatchSegmentGlob(patSegments[i], relSegments[i]))
+                if (!MatchSegmentGlob(patSegments[i], relSegments[offset + i]))
                 {
                     allMatch = false;
                     break;
                 }
             }
 
-            if (allMatch && matchesHeader(candidate))
+            if (allMatch && (anyDepth ? matchesExactHeader(candidate) : matchesHeader(candidate)))
             {
                 targetType = candidate;
                 return true;
