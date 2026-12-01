@@ -135,20 +135,24 @@ public sealed class MpUnmanagedLayout
 public sealed class MpRootRules
 {
     public IReadOnlyDictionary<string, string> ExactPaths { get; }
+    public IReadOnlyDictionary<string, string> PathPatterns { get; }
     public IReadOnlyDictionary<string, string> DirPrefixes { get; }
     public IReadOnlyDictionary<string, string> Basenames { get; }
 
     public MpRootRules(
         Dictionary<string, string> exactPaths,
         Dictionary<string, string> dirPrefixes,
-        Dictionary<string, string> basenames)
+        Dictionary<string, string> basenames,
+        Dictionary<string, string>? pathPatterns = null)
     {
         ExactPaths = exactPaths;
+        PathPatterns = pathPatterns ?? new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
         DirPrefixes = dirPrefixes;
         Basenames = basenames;
     }
 
-    public bool IsEmpty => ExactPaths.Count == 0 && DirPrefixes.Count == 0 && Basenames.Count == 0;
+    public bool IsEmpty =>
+        ExactPaths.Count == 0 && PathPatterns.Count == 0 && DirPrefixes.Count == 0 && Basenames.Count == 0;
 }
 
 public sealed class MemoryPackSchema

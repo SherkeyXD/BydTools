@@ -17,10 +17,12 @@ public sealed class MemoryPackRootResolver
     private readonly MemoryPackSchema _schema;
     private readonly List<(HashSet<string> Tokens, string Name, int? Wire)> _basenameTokenIndex = [];
     private readonly List<(HashSet<string> Tokens, int Wire, bool Marker, string Name)> _targetTokenIndex = [];
+    private readonly (string[] Segments, int ConcreteChars, string Pattern, string Target)[] _sortedPathPatterns;
 
     internal MemoryPackRootResolver(MemoryPackSchema schema)
     {
         _schema = schema;
+        _sortedPathPatterns = BuildSortedPathPatterns(schema.RootRules);
         BuildTokenIndexes();
     }
 
@@ -92,6 +94,12 @@ public sealed class MemoryPackRootResolver
             return header is null || wire is null || wire == header || header < wire;
         }
 
+        bool MatchesExactHeader(string candidate)
+        {
+            int? wire = _schema.WireLength(candidate);
+            return header is null || wire is null || wire == header;
+        }
+
         string relStem = NormalizeJsonDataStem(normalized);
         MpRootRules? rules = _schema.RootRules;
 
@@ -104,7 +112,16 @@ public sealed class MemoryPackRootResolver
             return true;
         }
 
-        // 2. Native exact filename stem (e.g. "GameplayConfigMissionAreaTable").
+        // 2. Native placeholder path pattern (e.g. "NavMesh/*/LunaArea",
+        //    "LevelGenForRuntime/FactoryChapterSimpleData/FactoryChapterSimpleData_*").
+        if (_sortedPathPatterns.Length > 0
+            && TryMatchPathPattern(relStem, MatchesHeader, out string? patternType))
+        {
+            targetType = patternType;
+            return true;
+        }
+
+        // 3. Native exact filename stem (e.g. "GameplayConfigMissionAreaTable").
         if (rules != null
             && rules.Basenames.TryGetValue(basename, out string? ruleBasenameType)
             && MatchesHeader(ruleBasenameType))
@@ -113,7 +130,7 @@ public sealed class MemoryPackRootResolver
             return true;
         }
 
-        // 3. Exact C# type basename from type_index / schema-bundle.
+        // 4. Exact C# type basename from type_index / schema-bundle.
         if (_schema.ByBasename.TryGetValue(basename, out var exactList) && exactList.Count > 0)
         {
             string? exact = Prefer(exactList);
@@ -129,9 +146,11 @@ public sealed class MemoryPackRootResolver
             }
         }
 
-        // 4. Native longest directory prefix (e.g. "SpawnerConfig/...").
+        // 5. Native longest directory prefix (e.g. "SpawnerConfig/...").
+        // Require exact wire length match so a parent folder rule cannot hijack a
+        // shorter unrelated file inside a nested subfolder.
         if (rules != null
-            && TryMatchDirPrefix(rules, relStem, MatchesHeader, out string? dirPrefixType))
+            && TryMatchDirPrefix(rules, relStem, MatchesExactHeader, out string? dirPrefixType))
         {
             targetType = dirPrefixType;
             return true;
@@ -257,6 +276,114 @@ public sealed class MemoryPackRootResolver
         }
 
         return false;
+    }
+
+    private static (string[] Segments, int ConcreteChars, string Pattern, string Target)[] BuildSortedPathPatterns(
+        MpRootRules? rules)
+    {
+        if (rules == null || rules.PathPatterns.Count == 0)
+            return [];
+
+        var list = new List<(string[] Segments, int ConcreteChars, string Pattern, string Target)>(rules.PathPatterns.Count);
+        foreach (var (pattern, target) in rules.PathPatterns)
+        {
+            string[] segments = pattern.Split('/', StringSplitOptions.RemoveEmptyEntries);
+            if (segments.Length == 0)
+                continue;
+            int concrete = 0;
+            foreach (char ch in pattern)
+            {
+                if (ch is not '*' and not '/')
+                    concrete++;
+            }
+            list.Add((segments, concrete, pattern, target));
+        }
+
+        list.Sort((a, b) =>
+        {
+            int segCmp = b.Segments.Length.CompareTo(a.Segments.Length);
+            if (segCmp != 0)
+                return segCmp;
+            int charCmp = b.ConcreteChars.CompareTo(a.ConcreteChars);
+            if (charCmp != 0)
+                return charCmp;
+            return string.CompareOrdinal(a.Pattern, b.Pattern);
+        });
+        return [.. list];
+    }
+
+    private bool TryMatchPathPattern(
+        string relStem,
+        Func<string, bool> matchesHeader,
+        out string? targetType)
+    {
+        targetType = null;
+        string[] relSegments = relStem.Split('/', StringSplitOptions.RemoveEmptyEntries);
+        if (relSegments.Length == 0)
+            return false;
+
+        foreach (var (patSegments, _, _, candidate) in _sortedPathPatterns)
+        {
+            if (patSegments.Length != relSegments.Length)
+                continue;
+
+            bool allMatch = true;
+            for (int i = 0; i < patSegments.Length; i++)
+            {
+                if (!MatchSegmentGlob(patSegments[i], relSegments[i]))
+                {
+                    allMatch = false;
+                    break;
+                }
+            }
+
+            if (allMatch && matchesHeader(candidate))
+            {
+                targetType = candidate;
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    private static bool MatchSegmentGlob(string pattern, string text)
+    {
+        if (pattern == "*")
+            return true;
+        if (!pattern.Contains('*', StringComparison.Ordinal))
+            return string.Equals(pattern, text, StringComparison.OrdinalIgnoreCase);
+
+        int p = 0;
+        int t = 0;
+        int starIdx = -1;
+        int matchIdx = 0;
+        while (t < text.Length)
+        {
+            if (p < pattern.Length && (pattern[p] == text[t] || char.ToUpperInvariant(pattern[p]) == char.ToUpperInvariant(text[t])))
+            {
+                p++;
+                t++;
+            }
+            else if (p < pattern.Length && pattern[p] == '*')
+            {
+                starIdx = p++;
+                matchIdx = t;
+            }
+            else if (starIdx >= 0)
+            {
+                p = starIdx + 1;
+                t = ++matchIdx;
+            }
+            else
+            {
+                return false;
+            }
+        }
+
+        while (p < pattern.Length && pattern[p] == '*')
+            p++;
+        return p == pattern.Length;
     }
 
     internal static HashSet<string> Tokens(string text)

@@ -113,6 +113,7 @@ internal static class MemoryPackBundleLoader
         }
 
         var exactPaths = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+        var pathPatterns = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
         var dirPrefixes = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
         var basenames = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
         int count = reader.ReadMapHeader();
@@ -126,6 +127,8 @@ internal static class MemoryPackBundleLoader
 
             if (key.SequenceEqual("exact_paths"u8))
                 ReadStringMap(ref reader, exactPaths);
+            else if (key.SequenceEqual("path_patterns"u8))
+                ReadStringMap(ref reader, pathPatterns);
             else if (key.SequenceEqual("dir_prefixes"u8))
                 ReadStringMap(ref reader, dirPrefixes);
             else if (key.SequenceEqual("basenames"u8))
@@ -134,7 +137,7 @@ internal static class MemoryPackBundleLoader
                 reader.Skip();
         }
 
-        var rules = new MpRootRules(exactPaths, dirPrefixes, basenames);
+        var rules = new MpRootRules(exactPaths, dirPrefixes, basenames, pathPatterns);
         return rules.IsEmpty ? null : rules;
     }
 
